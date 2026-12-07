@@ -167,6 +167,8 @@ import com.android.server.utils.WatchedSparseIntArray;
 import com.android.server.wm.ActivityTaskManagerInternal;
 
 import com.android.server.rr.QuickSwitchService;
+import com.android.server.spoof.apphide.AppHideConstants;
+import com.android.server.spoof.apphide.AppHidePolicyService;
 
 import libcore.util.EmptyArray;
 
@@ -1015,6 +1017,25 @@ public class ComputerEngine implements Computer {
         return getApplicationInfoInternal(packageName, flags, Binder.getCallingUid(), userId);
     }
 
+    private int resolveEffectiveCallingUid(int callingUid) {
+        return Process.isIsolated(callingUid) ? getIsolatedOwner(callingUid) : callingUid;
+    }
+
+    private boolean shouldHideByAppHidePolicy(int callingUid, String targetPackage) {
+        final AppHidePolicyService appHide = AppHidePolicyService.get();
+        return appHide != null && appHide.shouldHideFromUid(
+                this, resolveEffectiveCallingUid(callingUid), targetPackage);
+    }
+
+    private static String getResolveInfoPackageName(ResolveInfo info) {
+        if (info == null) return null;
+        if (info.resolvePackageName != null) return info.resolvePackageName;
+        if (info.activityInfo != null) return info.activityInfo.packageName;
+        if (info.serviceInfo != null) return info.serviceInfo.packageName;
+        if (info.providerInfo != null) return info.providerInfo.packageName;
+        return null;
+    }
+
     /**
      * Important: The provided filterCallingUid is used exclusively to filter out applications
      * that can be seen based on user state. It's typically the original caller uid prior
@@ -1034,6 +1055,7 @@ public class ComputerEngine implements Computer {
                     false /* requireFullPermission */, false /* checkShell */,
                     "get application info");
         }
+        if (shouldHideByAppHidePolicy(filterCallingUid, packageName)) return null;
 
         return getApplicationInfoInternalBody(packageName, flags, filterCallingUid, userId);
     }
@@ -1265,6 +1287,13 @@ public class ComputerEngine implements Computer {
             final ResolveInfo info = resolveInfos.get(i);
             if (info.activityInfo != null && AppsFilterBase.shouldHideFromUid(
                     this, filterCallingUid, info.activityInfo.packageName)) {
+                resolveInfos.remove(i);
+                continue;
+            }
+            final AppHidePolicyService appHide = AppHidePolicyService.get();
+            if (appHide != null && appHide.shouldHideActivityLaunchFromUid(
+                    this, resolveEffectiveCallingUid(filterCallingUid),
+                    getResolveInfoPackageName(info))) {
                 resolveInfos.remove(i);
                 continue;
             }
@@ -1707,6 +1736,7 @@ public class ComputerEngine implements Computer {
         flags = updateFlagsForPackage(flags, userId);
         enforceCrossUserPermission(Binder.getCallingUid(), userId,
                 false /* requireFullPermission */, false /* checkShell */, "get package info");
+        if (shouldHideByAppHidePolicy(filterCallingUid, packageName)) return null;
 
         return getPackageInfoInternalBody(packageName, versionCode, flags, filterCallingUid,
                 userId);
@@ -4286,6 +4316,10 @@ public class ComputerEngine implements Computer {
     @Override
     public ArrayMap<String, String> getSystemSharedLibraryNamesAndPaths() {
         // allow instant applications
+        final int callingUid = Binder.getCallingUid();
+        final boolean filterRomLibs =
+                UserHandle.getAppId(callingUid) >= Process.FIRST_APPLICATION_UID
+                        && !AppsFilterBase.canCallerAccessHiddenPackages(this, callingUid);
         final WatchedArrayMap<String, WatchedLongSparseArray<SharedLibraryInfo>> sharedLibraries =
                 getSharedLibraries();
         final ArrayMap<String, String> libs = new ArrayMap<>();
@@ -4299,13 +4333,16 @@ public class ComputerEngine implements Computer {
             for (int j = 0; j < versionCount; j++) {
                 SharedLibraryInfo libraryInfo = versionedLib.valueAt(j);
                 if (!libraryInfo.isStatic()) {
-                    libs.put(libraryInfo.getName(), libraryInfo.getPath());
+                    if (!filterRomLibs
+                            || !AppsFilterBase.isHiddenRomSharedLibrary(libraryInfo.getName())) {
+                        libs.put(libraryInfo.getName(), libraryInfo.getPath());
+                    }
                     break;
                 }
                 final PackageStateInternal ps =
                         getPackageStateInternal(libraryInfo.getPackageName());
-                if (ps != null && !filterSharedLibPackage(ps, Binder.getCallingUid(),
-                        UserHandle.getUserId(Binder.getCallingUid()),
+                if (ps != null && !filterSharedLibPackage(ps, callingUid,
+                        UserHandle.getUserId(callingUid),
                         PackageManager.MATCH_STATIC_SHARED_AND_SDK_LIBRARIES)) {
                     libs.put(libraryInfo.getName(), libraryInfo.getPath());
                     break;
@@ -4741,6 +4778,7 @@ public class ComputerEngine implements Computer {
     private void addPackageHoldingPermissions(ArrayList<PackageInfo> list, PackageStateInternal ps,
             String[] permissions, boolean[] tmp, @PackageManager.PackageInfoFlagsBits long flags,
             int userId) {
+        if (shouldHideByAppHidePolicy(Binder.getCallingUid(), ps.getPackageName())) return;
         int numMatch = 0;
         for (int i=0; i<permissions.length; i++) {
             final String permission = permissions[i];
@@ -5228,6 +5266,17 @@ public class ComputerEngine implements Computer {
     @Override
     public String getInstallerPackageName(@NonNull String packageName, @UserIdInt int userId) {
         final int callingUid = Binder.getCallingUid();
+        final AppHidePolicyService appHide = AppHidePolicyService.get();
+        if (appHide != null) {
+            final int appHideInstall = appHide.shouldHideInstallationSource(
+                    this, resolveEffectiveCallingUid(callingUid), packageName, userId);
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_USER) {
+                return AppHideConstants.VENDING_PACKAGE_NAME;
+            }
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_SYSTEM) {
+                return null;
+            }
+        }
         final InstallSource installSource = getInstallSource(packageName, callingUid, userId);
         if (installSource == null) {
             throw new IllegalArgumentException("Unknown package: " + packageName);
@@ -5268,6 +5317,17 @@ public class ComputerEngine implements Computer {
         final int callingUid = Binder.getCallingUid();
         enforceCrossUserPermission(callingUid, userId, false /* requireFullPermission */,
                 false /* checkShell */, "getInstallSourceInfo");
+        final AppHidePolicyService appHide = AppHidePolicyService.get();
+        if (appHide != null) {
+            final int appHideInstall = appHide.shouldHideInstallationSource(
+                    this, resolveEffectiveCallingUid(callingUid), packageName, userId);
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_USER) {
+                return appHide.getFakeUserInstallSourceInfo();
+            }
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_SYSTEM) {
+                return appHide.getFakeSystemInstallSourceInfo();
+            }
+        }
 
         String installerPackageName;
         String initiatingPackageName;
@@ -5651,6 +5711,18 @@ public class ComputerEngine implements Computer {
     public boolean isCallerInstallerOfRecord(@NonNull AndroidPackage pkg, int callingUid) {
         if (pkg == null) {
             return false;
+        }
+        final AppHidePolicyService appHide = AppHidePolicyService.get();
+        if (appHide != null) {
+            final int effectiveUid = resolveEffectiveCallingUid(callingUid);
+            final int appHideInstall = appHide.shouldHideInstallationSource(
+                    this, effectiveUid, pkg.getPackageName(), UserHandle.getUserId(effectiveUid));
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_USER) {
+                return appHide.isVendingUid(effectiveUid);
+            }
+            if (appHideInstall == AppHideConstants.FAKE_INSTALL_SOURCE_SYSTEM) {
+                return false;
+            }
         }
         final PackageStateInternal packageState = getPackageStateInternal(pkg.getPackageName());
         if (packageState == null) {

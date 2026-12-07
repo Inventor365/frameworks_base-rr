@@ -1077,6 +1077,13 @@ interface IActivityManager {
 
     String getSpoofTrickyStorePatch();
 
+    ParcelFileDescriptor readAppHideConfigFd();
+    boolean writeAppHideConfigFd(in ParcelFileDescriptor fd);
+    String getAppHideFilterStats();
+    void clearAppHideFilterStats();
+    List<String> getAppHidePresetPackages(String presetName);
+    void reloadAppHidePresets();
+    Bundle getAppHideStatus();
     /**
      *  Should disable touch if three fingers swipe enabled
      */
