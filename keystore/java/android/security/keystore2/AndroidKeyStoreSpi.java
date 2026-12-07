@@ -91,8 +91,6 @@ import java.util.NoSuchElementException;
 import javax.crypto.SecretKey;
 
 import android.security.pif.PlayIntegritySpoofService;
-import android.security.trickystore.TrickyStoreService;
-import android.security.trickystore.CertificateHacker;
 
 /**
  * A java.security.KeyStore interface for the Android KeyStore. An instance of
@@ -119,8 +117,6 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
 
     private KeyStore2 mKeyStore;
     private @KeyProperties.Namespace int mNamespace = KeyProperties.NAMESPACE_APPLICATION;
-    
-    private static final ThreadLocal<Boolean> sInHack = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     // Defined in RFC 8410.
     private static final String ED25519_OID = "1.3.101.112";
@@ -254,7 +250,7 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
 
         caList[0] = leaf;
 
-        return hackCertificateChainIfNeeded(alias, caList);
+        return caList;
     }
 
     @Override
@@ -267,15 +263,7 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
 
         byte[] encodedCert = response.metadata.certificate;
         if (encodedCert != null) {
-            X509Certificate leaf = toCertificate(encodedCert);
-            if (leaf == null) return null;
-            // Ordinary X.509 keys need no second Keystore read. Attested keys
-            // may have a replacement leaf in the chain retrieval path.
-            if (leaf.getExtensionValue("1.3.6.1.4.1.11129.2.1.17") == null) {
-                return leaf;
-            }
-            Certificate[] chain = engineGetCertificateChain(alias);
-            return chain != null && chain.length > 0 ? chain[0] : leaf;
+            return toCertificate(encodedCert);
         }
 
         encodedCert = response.metadata.certificateChain;
@@ -317,59 +305,6 @@ public class AndroidKeyStoreSpi extends KeyStoreSpi {
             Log.w(NAME, "Cannot read MGF1 Digest setter flag value", e);
             return false;
         }
-    }
-
-    private static Certificate[] hackCertificateChainIfNeeded(
-            String alias, Certificate[] chain) {
-        if (chain == null || chain.length <= 1
-                || "TrickyStoreTeeCheck".equals(alias)
-                || "trickystore_attestation_key".equals(alias)
-                || isInternalAttestSignerAlias(alias)) {
-            return chain;
-        }
-        if (sInHack.get()) {
-            return chain;
-        }
-        sInHack.set(Boolean.TRUE);
-        try {
-            TrickyStoreService service = TrickyStoreService.getInstance();
-            // The SPI executes inside the requesting app process. Binder's
-            // calling UID can refer to an unrelated nested Binder transaction.
-            int callingUid = android.os.Process.myUid();
-            if (android.app.ActivityThread.getPackageManager() == null) {
-                return chain;
-            }
-            String[] packages = android.app.ActivityThread.getPackageManager()
-                    .getPackagesForUid(callingUid);
-
-            // Real Pixels only. A TEE leaf that still says unlocked, or boot
-            // patch 20000000, is re-signed with the keybox. Qualcomm keeps
-            // needHack() and is not refreshed here.
-            boolean pixelBoot = CertificateHacker.pixelBootStateNeedsHack(chain)
-                    && service.isAttestationTarget(callingUid, packages);
-            if (pixelBoot && !service.hasKeyboxes()) {
-                service.refreshKeyBox();
-            }
-            if (!service.hasKeyboxes()) {
-                return chain;
-            }
-
-            if (service.needHack(callingUid, packages) || pixelBoot) {
-                Certificate[] hackedChain = CertificateHacker.hackCertificateChain(chain, packages);
-                if (hackedChain != null) {
-                    if (hackedChain != chain) {
-                        Log.d(TAG, "TrickyStore: Updated certificate chain for " + alias
-                                + " in " + android.app.ActivityThread.currentProcessName());
-                    }
-                    return hackedChain;
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "TrickyStore: Failed to hack certificate chain", e);
-        } finally {
-            sInHack.set(Boolean.FALSE);
-        }
-        return chain;
     }
 
     @Override

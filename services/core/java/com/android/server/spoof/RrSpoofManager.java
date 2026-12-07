@@ -123,9 +123,7 @@ public class RrSpoofManager implements IRrSpoofManager {
     private static final String VENDING_PACKAGE = "com.android.vending";
     private static final String[] GMS_FAMILY = {
             VENDING_PACKAGE,
-            "com.google.android.gms.unstable",
             "com.google.android.gms",
-            "com.google.android.gms.persistent",
             "com.google.android.rkpdapp",
             "com.google.android.gsf",
             "com.google.android.contactkeys",
@@ -151,6 +149,8 @@ public class RrSpoofManager implements IRrSpoofManager {
     private static final String PIF_BUILD_TAGS_PROP = "persist.sys.pif.build.tags";
     private static final String PIF_BUILD_DESCRIPTION_PROP = "persist.sys.pif.build.description";
     private static final String PIF_BUILD_FLAVOR_PROP = "persist.sys.pif.build.flavor";
+    private static final String PIF_BUILD_FINGERPRINT_PROP = "persist.sys.pif.build.fingerprint";
+    private static final String PIF_BUILD_INCREMENTAL_PROP = "persist.sys.pif.build.incremental";
     // Config entries the fixed props above don't cover. Slot i holds "name=value", or
     // "*suffix=value" for a leading-* wildcard; the count says how many slots are live.
     // bionic's custom_rom_hide.cpp reads these with the same names and limits.
@@ -172,6 +172,7 @@ public class RrSpoofManager implements IRrSpoofManager {
     private volatile boolean mActivated;
     private volatile boolean mTrickyStoreOn = true;
     private TaskStackListener mTaskListener;
+    private ContentObserver mProvisioningObserver;
     private final Runnable mRefreshAfterClear = this::refreshNow;
     private final Runnable mRestartGms = this::stopGmsFamily;
     private final Runnable mHoldTimeout = () -> releaseAppHold("time limit");
@@ -214,9 +215,11 @@ public class RrSpoofManager implements IRrSpoofManager {
                 if (last == null) return;
                 if (TRICKYSTORE_ENABLED_KEY.equals(last)) {
                     mTrickyStoreOn = readTrickyStoreOn();
+                    TrickyStoreService.getInstance().initialize();
                     if (mTrickyStoreOn) {
                         syncTrickyStoreBootState();
                     }
+                    restartGmsFamilyNow();
                     return;
                 }
                 if (PIF_ENABLED_KEY.equals(last)) {
@@ -227,7 +230,13 @@ public class RrSpoofManager implements IRrSpoofManager {
                 if (Settings.Secure.SPOOF_PIF_CONFIG.equals(last)) {
                     onPifConfigChanged();
                 } else if (Settings.Secure.SPOOF_TRICKYSTORE_KEYBOX.equals(last)) {
+                    seedDefaultTargetsIfUnset();
+                    TrickyStoreService.getInstance().initialize();
                     syncTrickyStoreBootState();
+                    restartGmsFamilyNow();
+                } else if (Settings.Secure.SPOOF_TRICKYSTORE_PATCH.equals(last)) {
+                    TrickyStoreService.getInstance().initialize();
+                    restartGmsFamilyNow();
                 }
                 Log.i(TAG, "Spoof config refreshed: " + last);
             }
@@ -242,8 +251,14 @@ public class RrSpoofManager implements IRrSpoofManager {
                 false, mObserver, UserHandle.USER_ALL);
         mTrickyStoreOn = readTrickyStoreOn();
 
-        mActivated = Settings.Secure.getIntForUser(
+        boolean activated = Settings.Secure.getIntForUser(
                 mResolver, ACTIVATED_KEY, 0, UserHandle.USER_SYSTEM) != 0;
+        if (!activated && isDeviceProvisioned()) {
+            activated = true;
+            Settings.Secure.putIntForUser(mResolver, ACTIVATED_KEY, 1, UserHandle.USER_SYSTEM);
+            Log.i(TAG, "Device already provisioned at boot, auto-activating spoofing");
+        }
+        mActivated = activated;
         if (mActivated) {
             seedDefaultTargetsIfUnset();
             stagePifPropOverrides(getCached(Settings.Secure.SPOOF_PIF_CONFIG));
@@ -253,7 +268,8 @@ public class RrSpoofManager implements IRrSpoofManager {
                 syncTrickyStoreBootState();
             }
         } else {
-            Log.i(TAG, "Spoofing off until Settings is opened for the first time");
+            Log.i(TAG, "Spoofing deferred until Setup Wizard completes");
+            registerProvisioningWatcher();
             registerSettingsWatcher();
         }
         mHandler.post(this::startAppHold);
@@ -341,6 +357,39 @@ public class RrSpoofManager implements IRrSpoofManager {
         mTaskListener = null;
     }
 
+    private void registerProvisioningWatcher() {
+        if (mProvisioningObserver != null || mResolver == null) return;
+        mProvisioningObserver = new ContentObserver(mHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                if (!mActivated && isDeviceProvisioned()) {
+                    enableSpoofing();
+                }
+            }
+        };
+        try {
+            mResolver.registerContentObserver(
+                    Settings.Global.getUriFor(Settings.Global.DEVICE_PROVISIONED),
+                    false, mProvisioningObserver, UserHandle.USER_ALL);
+            mResolver.registerContentObserver(
+                    Settings.Secure.getUriFor(Settings.Secure.USER_SETUP_COMPLETE),
+                    false, mProvisioningObserver, UserHandle.USER_ALL);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to register provisioning watcher", e);
+            mProvisioningObserver = null;
+        }
+    }
+
+    private void unregisterProvisioningWatcher() {
+        if (mProvisioningObserver == null || mResolver == null) return;
+        try {
+            mResolver.unregisterContentObserver(mProvisioningObserver);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to unregister provisioning watcher", e);
+        }
+        mProvisioningObserver = null;
+    }
+
     /**
      * Flips spoofing on, reloads the configs system_server's own PIF and TrickyStore
      * instances cached empty while off, starts the refresh schedule and restarts the
@@ -350,15 +399,16 @@ public class RrSpoofManager implements IRrSpoofManager {
         if (mActivated) return;
         mActivated = true;
         Settings.Secure.putIntForUser(mResolver, ACTIVATED_KEY, 1, UserHandle.USER_SYSTEM);
+        unregisterProvisioningWatcher();
         unregisterSettingsWatcher();
-        Log.i(TAG, "Settings opened, enabling spoofing");
+        Log.i(TAG, "Enabling spoofing");
         PlayIntegritySpoofService.getInstance().loadConfig();
         TrickyStoreService.getInstance().initialize();
         seedDefaultTargetsIfUnset();
         stagePifPropOverrides(getCached(Settings.Secure.SPOOF_PIF_CONFIG));
         syncTrickyStoreBootState();
         scheduleFirstRefresh();
-        killGmsFamily();
+        restartGmsFamilyNow();
     }
 
     private void syncTrickyStoreBootState() {
@@ -384,7 +434,7 @@ public class RrSpoofManager implements IRrSpoofManager {
         if (!mActivated) return;
         PlayIntegritySpoofService.getInstance().loadConfig();
         stagePifPropOverrides(getCached(Settings.Secure.SPOOF_PIF_CONFIG));
-        killGmsFamily();
+        restartGmsFamilyNow();
     }
 
     private boolean isPifEnabled() {
@@ -493,19 +543,20 @@ public class RrSpoofManager implements IRrSpoofManager {
         if (useNativePixelPif(config)) {
             if (mActivated) {
                 stageNativePixelProps(config);
-                if (config == null || config.trim().isEmpty()) {
-                    killGmsFamily();
-                }
+                restartGmsFamilyNow();
             }
             return;
         }
         if (config != null && !config.trim().isEmpty()) {
-            if (mActivated) stagePifPropOverrides(config);
+            if (mActivated) {
+                stagePifPropOverrides(config);
+                restartGmsFamilyNow();
+            }
             return;
         }
 
         clearPifPropOverrides();
-        killGmsFamily();
+        restartGmsFamilyNow();
         Log.i(TAG, "PIF config cleared, dropped staged PIF props");
 
         mHandler.removeCallbacks(mRefreshAfterClear);
@@ -563,6 +614,10 @@ public class RrSpoofManager implements IRrSpoofManager {
                 : null);
         setStagedProp(PIF_BUILD_FLAVOR_PROP,
                 product != null && type != null ? product + "-" + type : null);
+        setStagedProp(PIF_BUILD_FINGERPRINT_PROP,
+                fingerprint != null && fingerprint.length() <= PROP_VALUE_MAX_CHARS
+                        ? fingerprint : null);
+        setStagedProp(PIF_BUILD_INCREMENTAL_PROP, incremental);
         setStagedProp(PIF_SECURITY_PATCH_PROP, securityPatch);
         setStagedProp(PIF_API_LEVEL_PROP, firstNonEmpty(
                 PixelDeviceRepository.resolveInitialSdkInt(device, null),
@@ -595,6 +650,8 @@ public class RrSpoofManager implements IRrSpoofManager {
         setStagedProp(PIF_BUILD_TAGS_PROP, null);
         setStagedProp(PIF_BUILD_DESCRIPTION_PROP, null);
         setStagedProp(PIF_BUILD_FLAVOR_PROP, null);
+        setStagedProp(PIF_BUILD_FINGERPRINT_PROP, null);
+        setStagedProp(PIF_BUILD_INCREMENTAL_PROP, null);
         stageCustomProps(null);
     }
 
@@ -966,12 +1023,34 @@ public class RrSpoofManager implements IRrSpoofManager {
         mHandler.postDelayed(mRestartGms, GMS_RESTART_DELAY_MS);
     }
 
+    private void restartGmsFamilyNow() {
+        if (!mActivated) {
+            Log.i(TAG, "Spoofing not activated, skipping GMS restart");
+            return;
+        }
+        mHandler.removeCallbacks(mRestartGms);
+        mHandler.post(mRestartGms);
+    }
+
+    private void clearVendingCache() {
+        try {
+            PackageManager pm = mContext.getPackageManager();
+            if (pm != null) {
+                pm.deleteApplicationCacheFilesAsUser(
+                        VENDING_PACKAGE, UserHandle.USER_SYSTEM, null);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to clear Play Store cache", e);
+        }
+    }
+
     private void stopGmsFamily() {
         try {
             ActivityManager am = mContext.getSystemService(ActivityManager.class);
             for (String pkg : GMS_FAMILY) {
                 am.forceStopPackage(pkg);
             }
+            clearVendingCache();
         } catch (Exception e) {
             Log.w(TAG, "Failed to restart GMS family after refresh", e);
         }
@@ -1123,6 +1202,11 @@ public class RrSpoofManager implements IRrSpoofManager {
                 : null);
         setStagedProp(PIF_BUILD_FLAVOR_PROP,
                 product != null && type != null ? product + "-" + type : null);
+        final String fingerprint = fields.get("FINGERPRINT");
+        setStagedProp(PIF_BUILD_FINGERPRINT_PROP,
+                fingerprint != null && fingerprint.length() <= PROP_VALUE_MAX_CHARS
+                        ? fingerprint : null);
+        setStagedProp(PIF_BUILD_INCREMENTAL_PROP, incremental);
         setStagedProp(PIF_SECURITY_PATCH_PROP, firstNonEmpty(
                 fields.get("*.security_patch"), fields.get("SECURITY_PATCH"),
                 PixelDeviceRepository.securityPatchFromBuildId(buildId)));
